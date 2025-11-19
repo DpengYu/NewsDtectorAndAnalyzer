@@ -1,0 +1,148 @@
+version: '3.8'
+
+services:
+  # PostgreSQL Database
+  postgres:
+    image: postgres:15-alpine
+    container_name: newsdetector_postgres
+    environment:
+      POSTGRES_DB: newsdetector
+      POSTGRES_USER: newsdetector_user
+      POSTGRES_PASSWORD: newsdetector_password
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+      - ./init.sql:/docker-entrypoint-initdb.d/init.sql
+    ports:
+      - "5432:5432"
+    networks:
+      - newsdetector_network
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U newsdetector_user -d newsdetector"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+
+  # Redis for caching and job queue
+  redis:
+    image: redis:7-alpine
+    container_name: newsdetector_redis
+    ports:
+      - "6379:6379"
+    volumes:
+      - redis_data:/data
+    networks:
+      - newsdetector_network
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+
+  # Backend API
+  backend:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    container_name: newsdetector_backend
+    environment:
+      - DATABASE_URL=postgresql://newsdetector_user:newsdetector_password@postgres:5432/newsdetector
+      - REDIS_URL=redis://redis:6379/0
+      - SECRET_KEY=your-super-secret-key-change-this-in-production
+      - ZHIPU_API_KEY=${ZHIPU_API_KEY}
+      - SMTP_HOST=${SMTP_HOST}
+      - SMTP_PORT=${SMTP_PORT}
+      - SMTP_USER=${SMTP_USER}
+      - SMTP_PASSWORD=${SMTP_PASSWORD}
+      - EMAIL_FROM=${EMAIL_FROM}
+      - DEBUG=false
+      - FETCH_INTERVAL_MINUTES=60
+      - DATA_RETENTION_DAYS=30
+      - DAILY_PUSH_ENABLED=false
+      - DAILY_PUSH_TIME=09:00
+    ports:
+      - "8000:8000"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    networks:
+      - newsdetector_network
+    restart: unless-stopped
+    volumes:
+      - ./backend:/app
+    command: >
+      sh -c "
+        echo 'Waiting for database...' &&
+        python -c \"import time; time.sleep(10)\" &&
+        echo 'Running database migrations...' &&
+        alembic upgrade head &&
+        echo 'Starting backend...' &&
+        uvicorn app.main:app --host 0.0.0.0 --port 8000
+      "
+
+  # Worker for scheduled tasks
+  worker:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    container_name: newsdetector_worker
+    environment:
+      - DATABASE_URL=postgresql://newsdetector_user:newsdetector_password@postgres:5432/newsdetector
+      - REDIS_URL=redis://redis:6379/0
+      - SECRET_KEY=your-super-secret-key-change-this-in-production
+      - ZHIPU_API_KEY=${ZHIPU_API_KEY}
+      - SMTP_HOST=${SMTP_HOST}
+      - SMTP_PORT=${SMTP_PORT}
+      - SMTP_USER=${SMTP_USER}
+      - SMTP_PASSWORD=${SMTP_PASSWORD}
+      - EMAIL_FROM=${EMAIL_FROM}
+      - DEBUG=false
+      - FETCH_INTERVAL_MINUTES=60
+      - DATA_RETENTION_DAYS=30
+      - DAILY_PUSH_ENABLED=false
+      - DAILY_PUSH_TIME=09:00
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    networks:
+      - newsdetector_network
+    restart: unless-stopped
+    volumes:
+      - ./backend:/app
+    command: >
+      sh -c "
+        echo 'Starting worker...' &&
+        python -m app.workers.schedule_tasks
+      "
+
+  # Frontend
+  frontend:
+    build:
+      context: ./frontend
+      dockerfile: Dockerfile
+    container_name: newsdetector_frontend
+    environment:
+      - NEXT_PUBLIC_API_URL=http://localhost:8000
+    ports:
+      - "3000:3000"
+    depends_on:
+      - backend
+    networks:
+      - newsdetector_network
+    restart: unless-stopped
+    volumes:
+      - ./frontend:/app
+      - /app/node_modules
+
+volumes:
+  postgres_data:
+  redis_data:
+
+networks:
+  newsdetector_network:
+    driver: bridge
